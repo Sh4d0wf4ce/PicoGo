@@ -125,7 +125,7 @@ void CameraThread::run() {
 
     // Potwierdzanie nowych ID (2 kolejne klatki) + trzymanie utraconych (8 klatek)
     constexpr int CONFIRM_FRAMES = 2;
-    constexpr int MAX_MISSED_FRAMES = 8;
+    constexpr int MAX_MISSED_FRAMES = 15;
     QMap<int, DetectedMarker> known;
     QMap<int, int> pending;
 
@@ -1155,28 +1155,38 @@ void MainWindow::resetTrackMemory(VisionTrack &tr) {
     tr.hasPrevError = false;
 }
 
-bool MainWindow::driveMarkerToPoint(VisionTrack &tr, QPointF target, double speedCap, double pxScale) {
-    // Regulator PD ze skalowaniem względem rozdzielczości (z swarm_controller_2.py)
-    const double arrivalRadiusPx = 16.0 * pxScale;
-    const double slowdownRadiusPx = 220.0 * pxScale;
-    constexpr double MIN_MOVING_SPEED = 0.08;
-    constexpr double DRIVE_MAX_TURN = 0.25;
-    constexpr double FULL_TURN_DEG = 100.0;
-    constexpr double DEADBAND_DEG = 4.0;
-    constexpr double MAX_TURN_RATIO = 0.78;
-    constexpr double TURN_D_GAIN = 0.00055;
-    constexpr double ERR_RATE_TAU = 0.08;
-    constexpr double SPD_TAU = 0.18;
-    constexpr double TRN_TAU = 0.14;
+bool MainWindow::driveMarkerToPoint(VisionTrack &tr, QPointF target, double speedCap,
+                                    double pxScale, bool continuousMode) {
+    // 3x krótsza strefa hamowania w trybie ciągłym -> fioletowa kropka trzyma się 4-8 cm przed robotem
+    const double arrivalRadiusPx  = std::max(6.0,  (continuousMode ? 10.0 : 16.0) * pxScale);
+    const double slowdownRadiusPx = std::max(30.0, (continuousMode ? 75.0 : 200.0) * pxScale);
+
+    constexpr double MIN_MOVING_SPEED = 0.16;
+    constexpr double DRIVE_MAX_TURN   = 0.28;
+    constexpr double FULL_TURN_DEG    = 95.0;
+    constexpr double DEADBAND_DEG     = 3.5;
+    constexpr double MAX_TURN_RATIO   = 0.80;
+    constexpr double TURN_D_GAIN      = 0.00055;
+    constexpr double ERR_RATE_TAU     = 0.07;
+    constexpr double SPD_TAU          = 0.12;
+    constexpr double TRN_TAU          = 0.11;
 
     double dx = target.x() - tr.centerX;
     double dy = target.y() - tr.centerY;
     double dist = std::hypot(dx, dy);
 
     if (dist <= arrivalRadiusPx) {
-        sendVisionDriveCmd(tr.markerId, 0.0, 0.0);
-        resetTrackMemory(tr);
-        return true;
+        if (!continuousMode) {
+            sendVisionDriveCmd(tr.markerId, 0.0, 0.0);
+            resetTrackMemory(tr);
+            return true;
+        }
+        // W trybie ciągłym (ławica/okrąg) nie dajemy twardego STOP i nie zerujemy filtrów
+        double glideSpeed = std::max(MIN_MOVING_SPEED, tr.smoothedSpeed * 0.85);
+        tr.smoothedSpeed = glideSpeed;
+        tr.smoothedTurn *= 0.5;
+        sendVisionDriveCmd(tr.markerId, tr.smoothedSpeed, tr.smoothedTurn);
+        return false;
     }
 
     double desiredDeg = std::atan2(dy, dx) * 180.0 / kPi;
@@ -1185,9 +1195,9 @@ bool MainWindow::driveMarkerToPoint(VisionTrack &tr, QPointF target, double spee
 
     double distScale = (dist >= slowdownRadiusPx)
                            ? 1.0
-                           : (0.40 + 0.60 * std::clamp((dist - arrivalRadiusPx) / std::max(1.0, slowdownRadiusPx - arrivalRadiusPx), 0.0, 1.0));
+                           : (0.35 + 0.65 * std::clamp((dist - arrivalRadiusPx) / std::max(1.0, slowdownRadiusPx - arrivalRadiusPx), 0.0, 1.0));
     double headShape = 0.5 * (1.0 + std::cos(ae * kPi / 180.0));
-    double headScale = 0.68 + 0.32 * headShape;
+    double headScale = 0.65 + 0.35 * headShape;
 
     double speed = std::max(MIN_MOVING_SPEED, speedCap * distScale * headScale);
     int turnSign = comboTurnSign->currentData().toInt();
@@ -1201,7 +1211,6 @@ bool MainWindow::driveMarkerToPoint(VisionTrack &tr, QPointF target, double spee
     double dt = (tr.lastControlMs == 0) ? (1.0 / 30.0) : std::clamp((now - tr.lastControlMs) / 1000.0, 0.005, 0.2);
     tr.lastControlMs = now;
 
-    // Człon różniczkujący D tłumiący oscylacje
     if (tr.hasPrevError) {
         double rate = normalizeAngleDeg(error - tr.prevError) / dt;
         double aRate = 1.0 - std::exp(-dt / ERR_RATE_TAU);
@@ -1228,25 +1237,25 @@ void MainWindow::stepVisionControl(int frameW, int frameH) {
     if (visionMode == VisionMode::None || visionMode == VisionMode::CircleSetup) return;
     qint64 now = QDateTime::currentMSecsSinceEpoch();
 
-    // Skala pikseli względem referencji 6.75 px/cm (1080p bez zoomu w swarm_controller_2.py)
+    // Obniżona podłoga clamp (0.15 zamiast 0.30) pod wysoką kamerę szerokokątną
     double ppc = flockingSim.getArenaPxPerCm(frameW, frameH);
-    double pxScale = (ppc > 0.1) ? std::clamp(ppc / 6.75, 0.3, 3.0) : (frameW / 1920.0);
+    double pxScale = (ppc > 0.1) ? std::clamp(ppc / 6.75, 0.15, 3.0) : (frameW / 1920.0);
 
     if (visionMode == VisionMode::Point) {
         if (!visionTracks.contains(selectedMarkerId)) return;
         VisionTrack &tr = visionTracks[selectedMarkerId];
-        if ((now - tr.lastSeenMs) > 450 || tr.missedFrames > 3) {
+        if ((now - tr.lastSeenMs) > 450 || tr.missedFrames > 5) {
             sendVisionDriveCmd(selectedMarkerId, 0.0, 0.0);
             return;
         }
-        if (driveMarkerToPoint(tr, visionPointTarget, 0.36, pxScale)) {
+        if (driveMarkerToPoint(tr, visionPointTarget, 0.36, pxScale, false)) {
             visionMode = VisionMode::None;
             lblVisionStatus->setText(QString("Robot PICO_%1 dotarł do wskazanego celu!").arg(selectedMarkerId));
         }
     } else if (visionMode == VisionMode::FigureEight) {
         if (!visionTracks.contains(selectedMarkerId)) return;
         VisionTrack &tr = visionTracks[selectedMarkerId];
-        if ((now - tr.lastSeenMs) > 450 || tr.missedFrames > 3) {
+        if ((now - tr.lastSeenMs) > 450 || tr.missedFrames > 5) {
             sendVisionDriveCmd(selectedMarkerId, 0.0, 0.0);
             return;
         }
@@ -1265,14 +1274,14 @@ void MainWindow::stepVisionControl(int frameW, int frameH) {
             figure8Index = (figure8Index + 1) % figure8Path.size();
         }
         visionPointTarget = figure8Path[figure8Index];
-        driveMarkerToPoint(tr, visionPointTarget, 0.36, pxScale);
+        driveMarkerToPoint(tr, visionPointTarget, 0.36, pxScale, true);
     } else if (visionMode == VisionMode::Circle) {
         int dir = comboCircleDir->currentData().toInt();
         for (auto it = visionTracks.begin(); it != visionTracks.end(); ++it) {
             VisionTrack &tr = it.value();
             QString uid = findRobotUidByMarkerId(tr.markerId);
             if (uid.isEmpty() || !fleet.contains(uid)) continue;
-            if ((now - tr.lastSeenMs) > 450 || tr.missedFrames > 3) {
+            if ((now - tr.lastSeenMs) > 450 || tr.missedFrames > 5) {
                 sendVisionDriveCmd(tr.markerId, 0.0, 0.0);
                 continue;
             }
@@ -1280,34 +1289,14 @@ void MainWindow::stepVisionControl(int frameW, int frameH) {
             double targetPhi = phi + dir * (135.0 * pxScale / std::max(50.0, circleRadius));
             QPointF lookahead(circleCenter.x() + circleRadius * std::cos(targetPhi),
                               circleCenter.y() + circleRadius * std::sin(targetPhi));
-            driveMarkerToPoint(tr, lookahead, 0.25, pxScale);
+            driveMarkerToPoint(tr, lookahead, 0.28, pxScale, true);
         }
     } else if (visionMode == VisionMode::FlockingPreview) {
         double dt = (lastFlockingMs == 0) ? (1.0 / 30.0) : ((now - lastFlockingMs) / 1000.0);
         lastFlockingMs = now;
         flockingSim.step(dt);
     } else if (visionMode == VisionMode::FlockingRobots) {
-        // Bezpieczeństwo z swarm_controller_2.py: jeśli którykolwiek robot ławicy zniknął z kadru,
-        // zatrzymujemy wszystkie roboty i ZAMRAŻAMY czas symulacji (cele nie uciekają!).
-        const auto &boids = flockingSim.getBoids();
-        bool anyMissing = false;
-        for (const auto &b : boids) {
-            if (!visionTracks.contains(b.markerId) ||
-                (now - visionTracks[b.markerId].lastSeenMs) > 450 ||
-                visionTracks[b.markerId].missedFrames > 3) {
-                anyMissing = true;
-                break;
-            }
-        }
-        if (anyMissing) {
-            for (const auto &b : boids) {
-                sendVisionDriveCmd(b.markerId, 0.0, 0.0);
-                if (visionTracks.contains(b.markerId)) resetTrackMemory(visionTracks[b.markerId]);
-            }
-            lastFlockingMs = 0;
-            return;
-        }
-
+        // Brak globalnego STOP — symulacja i widoczne roboty jadą bez przerw
         double dt = (lastFlockingMs == 0) ? (1.0 / 30.0) : ((now - lastFlockingMs) / 1000.0);
         lastFlockingMs = now;
 
@@ -1317,7 +1306,26 @@ void MainWindow::stepVisionControl(int frameW, int frameH) {
         for (const auto &[mId, nPt] : targetsNorm) {
             QPointF tPx(nPt.x * frameW, nPt.y * frameH);
             flockingRobotTargetsPx[mId] = tPx;
-            driveMarkerToPoint(visionTracks[mId], tPx, 0.42, pxScale);
+
+            if (!visionTracks.contains(mId)) {
+                sendVisionDriveCmd(mId, 0.0, 0.0);
+                continue;
+            }
+
+            VisionTrack &vt = visionTracks[mId];
+            qint64 ageMs = now - vt.lastSeenMs;
+
+            if (ageMs <= 400 && vt.missedFrames <= 4) {
+                // Normalna jazda z zapasem mocy (0.55) -> robot siedzi blisko kropki
+                driveMarkerToPoint(vt, tPx, 0.55, pxScale, true);
+            } else if (ageMs <= 650 && vt.missedFrames <= 11) {
+                // Chwilowe mignięcie (do ~0.5 s): płynne dotaczanie bez zerowania filtrów
+                sendVisionDriveCmd(mId, vt.smoothedSpeed * 0.75, vt.smoothedTurn * 0.5);
+            } else {
+                // Robot naprawdę zniknął -> zatrzymujemy TYLKO jego
+                sendVisionDriveCmd(mId, 0.0, 0.0);
+                resetTrackMemory(vt);
+            }
         }
     }
 }

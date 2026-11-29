@@ -241,7 +241,7 @@ private:
     static int extractNumberFromName(const QString &name);
 
     void stepVisionControl(int frameW, int frameH);
-    bool driveMarkerToPoint(VisionTrack &tr, QPointF target, double speedCap, double pxScale);
+    bool driveMarkerToPoint(VisionTrack &tr, QPointF target, double speedCap, double pxScale, bool continuousMode = false);
     void resetTrackMemory(VisionTrack &tr);
     static double normalizeAngleDeg(double a);
 
