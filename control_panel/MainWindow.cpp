@@ -24,6 +24,7 @@
 #include <cmath>
 #include <algorithm>
 #include <set>
+#include <map>
 
 static constexpr double kPi = 3.14159265358979323846;
 
@@ -1161,7 +1162,7 @@ bool MainWindow::driveMarkerToPoint(VisionTrack &tr, QPointF target, double spee
     const double arrivalRadiusPx  = std::max(6.0,  (continuousMode ? 10.0 : 16.0) * pxScale);
     const double slowdownRadiusPx = std::max(30.0, (continuousMode ? 75.0 : 200.0) * pxScale);
 
-    constexpr double MIN_MOVING_SPEED = 0.16;
+    const double MIN_MOVING_SPEED = continuousMode ? 0.20 : 0.16;
     constexpr double DRIVE_MAX_TURN   = 0.28;
     constexpr double FULL_TURN_DEG    = 95.0;
     constexpr double DEADBAND_DEG     = 3.5;
@@ -1296,34 +1297,53 @@ void MainWindow::stepVisionControl(int frameW, int frameH) {
         lastFlockingMs = now;
         flockingSim.step(dt);
     } else if (visionMode == VisionMode::FlockingRobots) {
-        // Brak globalnego STOP — symulacja i widoczne roboty jadą bez przerw
+        const auto &boids = flockingSim.getBoids();
+
+        // Zbieramy realne stany wszystkich robotów ławicy z kamery
+        std::map<int, RealRobotState> realStates;
+        for (const auto &b : boids) {
+            RealRobotState st;
+            if (visionTracks.contains(b.markerId)) {
+                const VisionTrack &vt = visionTracks[b.markerId];
+                if ((now - vt.lastSeenMs) <= 400 && vt.missedFrames <= 4) {
+                    st.xNorm = vt.centerX / frameW;
+                    st.yNorm = vt.centerY / frameH;
+                    st.headingDeg = vt.angleDeg;
+                    st.visible = true;
+                }
+            }
+            realStates[b.markerId] = st;
+        }
+
         double dt = (lastFlockingMs == 0) ? (1.0 / 30.0) : ((now - lastFlockingMs) / 1000.0);
         lastFlockingMs = now;
 
-        auto targetsNorm = flockingSim.step(dt);
+        // Kropka zawsze ~18 cm przed nosem robota; suwak "Prędkość" skaluje PWM na żywo
+        auto targets = flockingSim.stepClosedLoop(dt, realStates, 18.0);
         flockingRobotTargetsPx.clear();
 
-        for (const auto &[mId, nPt] : targetsNorm) {
-            QPointF tPx(nPt.x * frameW, nPt.y * frameH);
-            flockingRobotTargetsPx[mId] = tPx;
+        double baseCruise = std::clamp(0.32 * (spinFlockSpeed->value() / 19.6), 0.22, 0.50);
 
-            if (!visionTracks.contains(mId)) {
-                sendVisionDriveCmd(mId, 0.0, 0.0);
+        for (const auto &t : targets) {
+            QPointF tPx(t.targetNorm.x * frameW, t.targetNorm.y * frameH);
+            flockingRobotTargetsPx[t.markerId] = tPx;
+
+            if (!visionTracks.contains(t.markerId)) {
+                sendVisionDriveCmd(t.markerId, 0.0, 0.0);
                 continue;
             }
 
-            VisionTrack &vt = visionTracks[mId];
+            VisionTrack &vt = visionTracks[t.markerId];
             qint64 ageMs = now - vt.lastSeenMs;
 
             if (ageMs <= 400 && vt.missedFrames <= 4) {
-                // Normalna jazda z zapasem mocy (0.55) -> robot siedzi blisko kropki
-                driveMarkerToPoint(vt, tPx, 0.55, pxScale, true);
+                driveMarkerToPoint(vt, tPx, baseCruise * t.speedScale, pxScale, true);
             } else if (ageMs <= 650 && vt.missedFrames <= 11) {
-                // Chwilowe mignięcie (do ~0.5 s): płynne dotaczanie bez zerowania filtrów
-                sendVisionDriveCmd(mId, vt.smoothedSpeed * 0.75, vt.smoothedTurn * 0.5);
+                // Krótkie mignięcie: płynne dotaczanie bez zerowania filtrów
+                sendVisionDriveCmd(t.markerId, vt.smoothedSpeed * 0.80, vt.smoothedTurn * 0.5);
             } else {
-                // Robot naprawdę zniknął -> zatrzymujemy TYLKO jego
-                sendVisionDriveCmd(mId, 0.0, 0.0);
+                // Robot naprawdę zniknął -> zatrzymujemy tylko jego
+                sendVisionDriveCmd(t.markerId, 0.0, 0.0);
                 resetTrackMemory(vt);
             }
         }

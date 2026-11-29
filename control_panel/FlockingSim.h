@@ -108,6 +108,21 @@ struct FlockingBoid {
     int cornerTurnSign = 0;
     double cornerHoldS = 0.0;
     double cornerCooldownS = 0.0;
+    double steerAngle = 0.0;
+    bool steerInit = false;
+};
+
+struct RealRobotState {
+    double xNorm = 0.5;
+    double yNorm = 0.5;
+    double headingDeg = 0.0;
+    bool visible = false;
+};
+
+struct ClosedLoopTarget {
+    int markerId = -1;
+    cv::Point2d targetNorm{0.5, 0.5};
+    double speedScale = 1.0;
 };
 
 struct ArenaOverlayPoly {
@@ -380,6 +395,84 @@ public:
         for (const auto &v : boids) {
             out.emplace_back(v.markerId, ownToNorm(v.x, v.y));
         }
+        return out;
+    }
+
+    // Pętla zamknięta ("marchewka na kiju"): cel zawsze carrotDistCm przed realnym robotem
+    std::vector<ClosedLoopTarget> stepClosedLoop(
+        double dt,
+        const std::map<int, RealRobotState> &realStates,
+        double carrotDistCm = 18.0) {
+        dt = std::clamp(dt, 0.005, 0.25);
+        std::vector<ClosedLoopTarget> out;
+        if (boids.empty()) return out;
+
+        const size_t n = boids.size();
+
+        // 1. Przypięcie boidów do realnych pozycji z kamery (zgubiony robot = statyczna przeszkoda)
+        for (auto &v : boids) {
+            auto it = realStates.find(v.markerId);
+            if (it != realStates.end() && it->second.visible) {
+                cv::Point2d own = normToOwn(it->second.xNorm, it->second.yNorm);
+                v.x = own.x;
+                v.y = own.y;
+                v.theta = wrapAngle(imageHeadingToOwnRad(
+                    it->second.xNorm, it->second.yNorm, it->second.headingDeg));
+                v.speed = params.speedCmS;
+                if (!v.steerInit) {
+                    v.steerAngle = v.theta;
+                    v.steerInit = true;
+                }
+            } else {
+                v.speed = 0.0;
+            }
+        }
+
+        // 2. Siły Boids + ściany + narożniki + predykcyjne omijanie z Modelu A
+        updateNoise(dt);
+        PairwiseCache pw;
+        computePairwise(pw);
+
+        // Szerszy stożek (60°) w pętli zamkniętej pozwala na pewniejsze omijanie przy ścianach
+        double savedCone = params.maxSteerTargetAngleDeg;
+        params.maxSteerTargetAngleDeg = std::max(savedCone, 60.0);
+
+        out.reserve(n);
+        const double maxCarrotErrRad = 65.0 * kPi / 180.0;
+        const double wLim = omegaLimit(params.speedCmS);
+        const double maxDw = params.angularAccelMaxRadS2 * dt;
+        const double steerAlpha = 1.0 - std::exp(-dt / 0.12);
+
+        for (size_t i = 0; i < n; ++i) {
+            auto &v = boids[i];
+            auto [dx, dy] = computeForces(i, pw);
+            double desiredAng = std::atan2(dy, dx);
+
+            // Wygładzenie kierunku marchewki (eliminuje drgania od szumu kamery)
+            v.steerAngle = wrapAngle(v.steerAngle + steerAlpha * wrapAngle(desiredAng - v.steerAngle));
+            double relErr = std::clamp(wrapAngle(v.steerAngle - v.theta), -maxCarrotErrRad, maxCarrotErrRad);
+            v.steerAngle = wrapAngle(v.theta + relErr);
+
+            // Estymacja omega na potrzeby pamięci narożników i predykcji po łukach
+            double wTarget = std::clamp(relErr / std::max(1e-6, params.turnResponseTauS), -wLim, wLim);
+            v.omega = std::clamp(v.omega + std::clamp(wTarget - v.omega, -maxDw, maxDw), -wLim, wLim);
+
+            if (v.cornerTurnSign != 0) v.cornerHoldS += dt;
+            if (v.cornerCooldownS > 0.0) v.cornerCooldownS = std::max(0.0, v.cornerCooldownS - dt);
+
+            // Delikatne zwolnienie przed ścianą/sąsiadem (min. 72% prędkości, bez stawania)
+            double vWall = effectiveWallSpeedLimit(v);
+            double vRob = pw.robotSpeedLimit[i];
+            double ratio = std::min(vWall, vRob) / std::max(1.0, params.speedCmS);
+            double speedScale = std::clamp(0.72 + 0.28 * ratio, 0.72, 1.0);
+
+            // Postawienie fioletowej kropki dokładnie carrotDistCm przed nosem robota
+            double cx = v.x + carrotDistCm * std::cos(v.steerAngle);
+            double cy = v.y + carrotDistCm * std::sin(v.steerAngle);
+            out.push_back({v.markerId, ownToNorm(cx, cy), speedScale});
+        }
+
+        params.maxSteerTargetAngleDeg = savedCone;
         return out;
     }
 
